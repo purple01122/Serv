@@ -5,12 +5,13 @@ import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 
-/** The ActorKit menu: start/stop recording, choose who to record and the radius. */
+/** The ActorKit menu: record, choose who and how far, pick an area, export to .glb. */
 public class ActorKitScreen extends Screen {
 
     private static final int PANEL_W = 240;
-    private static final int PANEL_H = 176;
+    private static final int PANEL_H = 198;
     private static final int BTN_W = 200;
+    private static final int HALF_W = 98;
     private static final int BTN_H = 20;
     private static final int ACCENT = 0xFFA855F7;
 
@@ -18,6 +19,7 @@ public class ActorKitScreen extends Screen {
     private Button recordButton;
     private Button filterButton;
     private Button radiusButton;
+    private Button exportButton;
 
     public ActorKitScreen(ActorKit kit) {
         super(Component.literal("ActorKit"));
@@ -35,7 +37,8 @@ public class ActorKitScreen extends Screen {
     @Override
     protected void init() {
         int x = (this.width - BTN_W) / 2;
-        int y = panelTop() + 54;
+        int xr = x + BTN_W - HALF_W;
+        int y = panelTop() + 50;
 
         recordButton = Button.builder(Component.empty(), b -> {
             if (kit.isRecording()) {
@@ -49,19 +52,43 @@ public class ActorKitScreen extends Screen {
         filterButton = Button.builder(Component.empty(), b -> {
             kit.cycleFilter();
             refreshButtons();
-        }).bounds(x, y + 24, BTN_W, BTN_H).build();
+        }).bounds(x, y + 24, HALF_W, BTN_H).build();
 
         radiusButton = Button.builder(Component.empty(), b -> {
             kit.cycleRadius();
             refreshButtons();
-        }).bounds(x, y + 48, BTN_W, BTN_H).build();
+        }).bounds(xr, y + 24, HALF_W, BTN_H).build();
+
+        Button point1Button = Button.builder(Component.literal("Точка 1"), b -> {
+            kit.setPoint(1);
+            refreshButtons();
+        }).bounds(x, y + 48, HALF_W, BTN_H).build();
+
+        Button point2Button = Button.builder(Component.literal("Точка 2"), b -> {
+            kit.setPoint(2);
+            refreshButtons();
+        }).bounds(xr, y + 48, HALF_W, BTN_H).build();
+
+        exportButton = Button.builder(Component.empty(), b -> {
+            kit.exportScene();
+            refreshButtons();
+        }).bounds(x, y + 72, BTN_W, BTN_H).build();
+
+        Button clearButton = Button.builder(Component.literal("Сброс области"), b -> {
+            kit.clearArea();
+            refreshButtons();
+        }).bounds(x, y + 96, HALF_W, BTN_H).build();
 
         Button closeButton = Button.builder(Component.literal("Закрыть"), b -> this.onClose())
-                .bounds(x, y + 72, BTN_W, BTN_H).build();
+                .bounds(xr, y + 96, HALF_W, BTN_H).build();
 
         this.addRenderableWidget(recordButton);
         this.addRenderableWidget(filterButton);
         this.addRenderableWidget(radiusButton);
+        this.addRenderableWidget(point1Button);
+        this.addRenderableWidget(point2Button);
+        this.addRenderableWidget(exportButton);
+        this.addRenderableWidget(clearButton);
         this.addRenderableWidget(closeButton);
         refreshButtons();
     }
@@ -69,11 +96,13 @@ public class ActorKitScreen extends Screen {
     private void refreshButtons() {
         boolean rec = kit.isRecording();
         recordButton.setMessage(Component.literal(rec ? "Остановить и сохранить" : "Начать запись"));
-        filterButton.setMessage(Component.literal("Кого писать: " + kit.getFilterLabel()));
-        radiusButton.setMessage(Component.literal("Радиус: " + kit.getRadius() + " блоков"));
-        // These two cannot be changed in the middle of a recording.
+        filterButton.setMessage(Component.literal("Кто: " + kit.getFilterShortLabel()));
+        radiusButton.setMessage(Component.literal("Радиус: " + kit.getRadius()));
+        exportButton.setMessage(Component.literal(kit.getExportLabel()));
+        // These can not be changed in the middle of a recording; export needs a finished take or an area.
         filterButton.active = !rec;
         radiusButton.active = !rec;
+        exportButton.active = !rec && kit.canExport();
     }
 
     @Override
@@ -87,22 +116,32 @@ public class ActorKitScreen extends Screen {
 
         // Frame and title
         graphics.outline(left, top, PANEL_W, PANEL_H, ACCENT);
-        drawCentered(graphics, "ActorKit", cx, top + 8, 0xFFFFFFFF);
-        graphics.fill(left + 12, top + 20, left + PANEL_W - 12, top + 21, ACCENT);
+        drawCentered(graphics, "ActorKit", cx, top + 7, 0xFFFFFFFF);
+        graphics.fill(left + 12, top + 18, left + PANEL_W - 12, top + 19, ACCENT);
 
-        // Status
+        // Status: recording and area
         if (kit.isRecording()) {
             int sec = (int) (kit.getTick() / 20);
             drawCentered(graphics, String.format("ЗАПИСЬ ИДЁТ  %02d:%02d", sec / 60, sec % 60),
-                    cx, top + 28, 0xFFFF5555);
-            drawCentered(graphics, "Существ записано: " + kit.getActorCount(), cx, top + 40, 0xFFCCCCCC);
+                    cx, top + 25, 0xFFFF5555);
+            drawCentered(graphics, "Существ записано: " + kit.getActorCount(), cx, top + 36, 0xFFCCCCCC);
         } else {
-            drawCentered(graphics, "Запись остановлена", cx, top + 28, 0xFFAAAAAA);
+            drawCentered(graphics, "Запись остановлена", cx, top + 25, 0xFFAAAAAA);
+            int areaColor = kit.isAreaTooBig() ? 0xFFFF5555 : (kit.hasArea() ? 0xFFA855F7 : 0xFF888888);
+            String area = kit.isAreaTooBig() ? kit.getAreaText() + " (слишком большая)" : kit.getAreaText();
+            drawCentered(graphics, area, cx, top + 36, areaColor);
         }
 
-        // Footer: result of the last save
-        int fy = top + 152;
-        if (kit.didLastSaveFail()) {
+        // Footer: result of the last save / export
+        int fy = top + 172;
+        if (kit.didLastExportFail()) {
+            String why = kit.getLastExportError() != null
+                    ? kit.getLastExportError() : "Не удалось экспортировать (см. latest.log)";
+            drawCentered(graphics, why, cx, fy, 0xFFFF5555);
+        } else if (kit.getLastExportName() != null) {
+            drawCentered(graphics, "Экспорт готов, папка actorkit:", cx, fy, 0xFF55FF55);
+            drawCentered(graphics, kit.getLastExportName(), cx, fy + 11, 0xFFFFFFFF);
+        } else if (kit.didLastSaveFail()) {
             drawCentered(graphics, "Не удалось сохранить (см. latest.log)", cx, fy, 0xFFFF5555);
         } else if (kit.getLastSavedName() != null) {
             drawCentered(graphics, "Сохранено в папку actorkit:", cx, fy, 0xFF55FF55);
