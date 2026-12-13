@@ -4,12 +4,14 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import com.mojang.blaze3d.platform.InputConstants;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
-import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.model.EntityModel;
 import net.minecraft.client.model.geom.ModelPart;
@@ -18,11 +20,13 @@ import net.minecraft.client.renderer.entity.LivingEntityRenderer;
 import net.minecraft.client.renderer.entity.state.LivingEntityRenderState;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.AABB;
+import org.lwjgl.glfw.GLFW;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -38,15 +42,15 @@ import java.util.Map;
 import java.util.UUID;
 
 /**
- * ActorKit, step 1: recording only (no menu yet).
+ * ActorKit 0.2: recording with a menu.
  *
- * Client-side mod. Every client tick it looks at all living entities around the player
- * (players and mobs), asks the game's own renderer to pose their model, and writes the
- * position, rotation and the transform of every model part (head, body, arms, legs, ...)
- * into a JSON file.
+ * Client-side mod. While recording, every game tick it looks at the living entities around
+ * the player, asks the game's own renderer to pose their model, and writes position,
+ * rotation and the transform of every model part into a JSON file.
  *
- * Commands:  /actorkit start   /actorkit stop   /actorkit
- * Output:    <game folder>/actorkit/take_<date>.json
+ * Open the menu:  key K (changeable in Controls)  or  /actorkit
+ * Commands:       /actorkit start   /actorkit stop   /actorkit status
+ * Output:         <game folder>/actorkit/take_<date>.json
  */
 public class ActorKit implements ClientModInitializer {
 
@@ -54,10 +58,31 @@ public class ActorKit implements ClientModInitializer {
     private static final Logger LOG = LoggerFactory.getLogger(MOD_ID);
     private static final Gson GSON = new GsonBuilder().create();
 
-    /** Radius around the player in which entities are recorded, in blocks. */
-    private static final double RADIUS = 32.0;
+    /** Radius choices (blocks) offered in the menu. */
+    private static final int[] RADII = {16, 32, 64};
     /** Safety limit so a forgotten recording cannot eat all memory: 5 minutes. */
     private static final long MAX_TICKS = 20L * 60L * 5L;
+
+    /** Who is recorded. */
+    public enum Filter {
+        ALL("Все"),
+        PLAYERS("Только игроки"),
+        MOBS("Только мобы");
+
+        public final String label;
+
+        Filter(String label) {
+            this.label = label;
+        }
+
+        boolean accepts(Entity e) {
+            return switch (this) {
+                case ALL -> true;
+                case PLAYERS -> e instanceof Player;
+                case MOBS -> !(e instanceof Player);
+            };
+        }
+    }
 
     private static Field childrenField;
 
@@ -85,53 +110,111 @@ public class ActorKit implements ClientModInitializer {
         }
     }
 
+    private KeyMapping openKey;
+
     private boolean recording = false;
     private long tick = 0;
+    private long lastGameTime = Long.MIN_VALUE;
     private int poseFailures = 0;
     private final Map<UUID, Actor> actors = new LinkedHashMap<>();
 
+    private Filter filter = Filter.ALL;
+    private int radiusIndex = 1;
+    private String lastSavedName = null;
+    private boolean lastSaveFailed = false;
+    private int menuOpenDelay = -1;
+
+    // ---------------------------------------------------------------- init
+
     @Override
     public void onInitializeClient() {
+        KeyMapping.Category category = KeyMapping.Category.register(Identifier.fromNamespaceAndPath(MOD_ID, "main"));
+        openKey = KeyMappingHelper.registerKeyMapping(
+                new KeyMapping("key.actorkit.open", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_K, category));
+
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
                 dispatcher.register(ClientCommands.literal("actorkit")
                         .executes(ctx -> {
-                            ctx.getSource().sendFeedback(Component.literal(recording
-                                    ? "ActorKit: идёт запись, тик " + tick + ", актёров: " + actors.size()
-                                    : "ActorKit: запись не идёт. /actorkit start — начать"));
+                            // The chat screen closes right after a command, so the menu opens a few ticks later.
+                            menuOpenDelay = 3;
                             return 1;
                         })
                         .then(ClientCommands.literal("start").executes(ctx -> {
-                            start(ctx.getSource());
+                            ctx.getSource().sendFeedback(Component.literal(startRecording()));
                             return 1;
                         }))
                         .then(ClientCommands.literal("stop").executes(ctx -> {
-                            stop(ctx.getSource());
+                            ctx.getSource().sendFeedback(Component.literal(stopRecording()));
+                            return 1;
+                        }))
+                        .then(ClientCommands.literal("status").executes(ctx -> {
+                            ctx.getSource().sendFeedback(Component.literal(recording
+                                    ? "ActorKit: идёт запись, тик " + tick + ", существ: " + actors.size()
+                                    : "ActorKit: запись не идёт."));
                             return 1;
                         }))));
 
         ClientTickEvents.END_CLIENT_TICK.register(this::onTick);
     }
 
+    // ---------------------------------------------------------------- state for the menu
+
+    public boolean isRecording() {
+        return recording;
+    }
+
+    public long getTick() {
+        return tick;
+    }
+
+    public int getActorCount() {
+        return actors.size();
+    }
+
+    public int getRadius() {
+        return RADII[radiusIndex];
+    }
+
+    public String getFilterLabel() {
+        return filter.label;
+    }
+
+    public String getLastSavedName() {
+        return lastSavedName;
+    }
+
+    public boolean didLastSaveFail() {
+        return lastSaveFailed;
+    }
+
+    public void cycleRadius() {
+        radiusIndex = (radiusIndex + 1) % RADII.length;
+    }
+
+    public void cycleFilter() {
+        Filter[] all = Filter.values();
+        filter = all[(filter.ordinal() + 1) % all.length];
+    }
+
     // ---------------------------------------------------------------- control
 
-    private void start(FabricClientCommandSource src) {
+    public String startRecording() {
         if (recording) {
-            src.sendFeedback(Component.literal("ActorKit: запись уже идёт."));
-            return;
+            return "ActorKit: запись уже идёт.";
         }
         actors.clear();
         tick = 0;
+        lastGameTime = Long.MIN_VALUE;
         poseFailures = 0;
         recording = true;
-        src.sendFeedback(Component.literal("ActorKit: запись началась. /actorkit stop — закончить."));
+        return "ActorKit: запись началась.";
     }
 
-    private void stop(FabricClientCommandSource src) {
+    public String stopRecording() {
         if (!recording) {
-            src.sendFeedback(Component.literal("ActorKit: запись не идёт."));
-            return;
+            return "ActorKit: запись не идёт.";
         }
-        src.sendFeedback(Component.literal(finishAndSave()));
+        return finishAndSave();
     }
 
     /** Stops recording, writes the file, returns a message for the player. */
@@ -164,24 +247,49 @@ public class ActorKit implements ClientModInitializer {
             try (Writer w = Files.newBufferedWriter(file)) {
                 GSON.toJson(root, w);
             }
-            String msg = "ActorKit: сохранено " + actors.size() + " актёров, " + tick + " тиков → " + file;
+            String msg = "ActorKit: сохранено " + actors.size() + " существ, " + tick + " тиков → " + file;
+            lastSavedName = file.getFileName().toString();
+            lastSaveFailed = false;
             actors.clear();
             return msg;
         } catch (Exception ex) {
             LOG.error("Could not save take", ex);
+            lastSaveFailed = true;
             return "ActorKit: не удалось сохранить файл (подробности в latest.log).";
         }
     }
 
-    // ---------------------------------------------------------------- recording
+    // ---------------------------------------------------------------- tick
 
     private void onTick(Minecraft mc) {
+        // Menu: key and delayed open after /actorkit
+        while (openKey.consumeClick()) {
+            if (mc.gui.screen() == null) {
+                mc.gui.setScreen(new ActorKitScreen(this));
+            }
+        }
+        if (menuOpenDelay >= 0) {
+            menuOpenDelay--;
+            if (menuOpenDelay < 0 && mc.gui.screen() == null) {
+                mc.gui.setScreen(new ActorKitScreen(this));
+            }
+        }
+
         if (!recording || mc.level == null || mc.player == null) {
             return;
         }
 
-        AABB box = mc.player.getBoundingBox().inflate(RADIUS);
-        List<Entity> found = mc.level.getEntities((Entity) null, box, e -> e instanceof LivingEntity && e.isAlive());
+        // Do not record the same game tick twice (for example while the game is paused).
+        long gameTime = mc.level.getGameTime();
+        if (gameTime == lastGameTime) {
+            return;
+        }
+        lastGameTime = gameTime;
+
+        AABB box = mc.player.getBoundingBox().inflate(getRadius());
+        Filter active = filter;
+        List<Entity> found = mc.level.getEntities((Entity) null, box,
+                e -> e instanceof LivingEntity && e.isAlive() && active.accepts(e));
 
         for (Entity e : found) {
             LivingEntity living = (LivingEntity) e;
@@ -197,6 +305,8 @@ public class ActorKit implements ClientModInitializer {
             mc.player.sendSystemMessage(Component.literal("ActorKit: достигнут лимит 5 минут. " + finishAndSave()));
         }
     }
+
+    // ---------------------------------------------------------------- capture
 
     private JsonObject captureFrame(LivingEntity e) {
         JsonObject f = new JsonObject();
