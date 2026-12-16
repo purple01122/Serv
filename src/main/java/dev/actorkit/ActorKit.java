@@ -3,9 +3,9 @@ package dev.actorkit;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
-import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.mojang.blaze3d.platform.InputConstants;
+import com.mojang.brigadier.arguments.StringArgumentType;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommands;
@@ -36,6 +36,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.Writer;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
@@ -45,17 +46,19 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 
 /**
- * ActorKit 0.4: recording, menu, export of actors and blocks to .glb (no textures yet).
+ * ActorKit 0.5: record players and mobs, keep several takes, put them into one scene
+ * together with blocks, and export everything as one animated .glb with textures.
  *
- * Client-side mod. While recording, every game tick it looks at the living entities around
- * the player, asks the game's own renderer to pose their model, and writes position,
- * rotation and the transform of every model part into a JSON file.
+ * Client-side mod. Open the menu with key K (changeable in Controls) or /actorkit.
+ * Files are in <game folder>/actorkit : take_<date>.json (recordings), take_<date>.glb (export),
+ * settings.json (which takes are in the scene, which skin), skins/ (downloaded skins).
  *
- * Open the menu:  key K (changeable in Controls)  or  /actorkit
- * Commands:       /actorkit start   /actorkit stop   /actorkit export   /actorkit area p1|p2|clear   /actorkit status
- * Output:         <game folder>/actorkit/take_<date>.json  and  take_<date>.glb
+ * Commands: /actorkit start | stop | status | export
+ *           /actorkit area p1 | p2 | clear
+ *           /actorkit skin auto|ely|mojang|none [nickname]   (for the take selected in the menu)
  */
 public class ActorKit implements ClientModInitializer {
 
@@ -113,8 +116,10 @@ public class ActorKit implements ClientModInitializer {
         final String name;
         final boolean player;
         final JsonArray frames = new JsonArray();
-        /** part path -> list of boxes {minX,minY,minZ,maxX,maxY,maxZ} in model pixels; read once per actor */
+        /** part path -> quads (20 numbers each); read once per actor */
         JsonObject geometry;
+        /** resource id of the texture of a mob; read once */
+        String texture;
 
         Actor(String type, String name, boolean player) {
             this.type = type;
@@ -123,80 +128,111 @@ public class ActorKit implements ClientModInitializer {
         }
     }
 
-    private KeyMapping openKey;
+    private record Posed(ModelPart root, String texture) {
+    }
 
+    private KeyMapping openKey;
+    private TakeStore store;
+
+    // recording
     private boolean recording = false;
     private long tick = 0;
     private long lastGameTime = Long.MIN_VALUE;
     private int poseFailures = 0;
     private Map<UUID, Actor> actors = new LinkedHashMap<>();
-    /** The last finished recording, kept in memory so it can be exported to .glb. */
-    private Map<UUID, Actor> lastTake = null;
-    private String lastStamp = null;
+    private Filter filter = Filter.ALL;
+    private int radiusIndex = 1;
+
+    // takes
+    private String selectedTake = null;
+    private String overwriteTarget = null;
+    private String lastSavedName = null;
+    private boolean lastSaveFailed = false;
+
+    // export
+    private volatile boolean exporting = false;
     private String lastExportName = null;
-    private boolean lastExportFailed = false;
     private String lastExportError = null;
+    private boolean lastExportFailed = false;
+
+    // area
     private BlockPos point1 = null;
     private BlockPos point2 = null;
 
-    private Filter filter = Filter.ALL;
-    private int radiusIndex = 1;
-    private String lastSavedName = null;
-    private boolean lastSaveFailed = false;
     private int menuOpenDelay = -1;
 
     // ---------------------------------------------------------------- init
 
     @Override
     public void onInitializeClient() {
+        store = new TakeStore(FabricLoader.getInstance().getGameDir().resolve("actorkit"));
+
         KeyMapping.Category category = KeyMapping.Category.register(Identifier.fromNamespaceAndPath(MOD_ID, "main"));
         openKey = KeyMappingHelper.registerKeyMapping(
                 new KeyMapping("key.actorkit.open", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_K, category));
 
-        ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
-                dispatcher.register(ClientCommands.literal("actorkit")
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) -> {
+            var root = ClientCommands.literal("actorkit")
+                    .executes(ctx -> {
+                        // The chat screen closes right after a command, so the menu opens a few ticks later.
+                        menuOpenDelay = 3;
+                        return 1;
+                    })
+                    .then(ClientCommands.literal("start").executes(ctx -> {
+                        ctx.getSource().sendFeedback(Component.literal(startRecording()));
+                        return 1;
+                    }))
+                    .then(ClientCommands.literal("stop").executes(ctx -> {
+                        ctx.getSource().sendFeedback(Component.literal(stopRecording()));
+                        return 1;
+                    }))
+                    .then(ClientCommands.literal("export").executes(ctx -> {
+                        ctx.getSource().sendFeedback(Component.literal(exportScene()));
+                        return 1;
+                    }))
+                    .then(ClientCommands.literal("status").executes(ctx -> {
+                        ctx.getSource().sendFeedback(Component.literal(recording
+                                ? "ActorKit: идёт запись, тик " + tick + ", существ: " + actors.size()
+                                : "ActorKit: запись не идёт. Записей в сцене: " + includedCount()));
+                        return 1;
+                    }))
+                    .then(ClientCommands.literal("area")
+                            .then(ClientCommands.literal("p1").executes(ctx -> {
+                                ctx.getSource().sendFeedback(Component.literal(setPoint(1)));
+                                return 1;
+                            }))
+                            .then(ClientCommands.literal("p2").executes(ctx -> {
+                                ctx.getSource().sendFeedback(Component.literal(setPoint(2)));
+                                return 1;
+                            }))
+                            .then(ClientCommands.literal("clear").executes(ctx -> {
+                                clearArea();
+                                ctx.getSource().sendFeedback(Component.literal("ActorKit: область сброшена."));
+                                return 1;
+                            })));
+
+            var skin = ClientCommands.literal("skin");
+            for (SkinFetcher.Source source : SkinFetcher.Source.values()) {
+                skin.then(ClientCommands.literal(source.command)
                         .executes(ctx -> {
-                            // The chat screen closes right after a command, so the menu opens a few ticks later.
-                            menuOpenDelay = 3;
+                            ctx.getSource().sendFeedback(Component.literal(setSkin(source, null)));
                             return 1;
                         })
-                        .then(ClientCommands.literal("start").executes(ctx -> {
-                            ctx.getSource().sendFeedback(Component.literal(startRecording()));
-                            return 1;
-                        }))
-                        .then(ClientCommands.literal("stop").executes(ctx -> {
-                            ctx.getSource().sendFeedback(Component.literal(stopRecording()));
-                            return 1;
-                        }))
-                        .then(ClientCommands.literal("export").executes(ctx -> {
-                            ctx.getSource().sendFeedback(Component.literal(exportScene()));
-                            return 1;
-                        }))
-                        .then(ClientCommands.literal("area")
-                                .then(ClientCommands.literal("p1").executes(ctx -> {
-                                    ctx.getSource().sendFeedback(Component.literal(setPoint(1)));
+                        .then(ClientCommands.argument("nick", StringArgumentType.word())
+                                .executes(ctx -> {
+                                    String nick = StringArgumentType.getString(ctx, "nick");
+                                    ctx.getSource().sendFeedback(Component.literal(setSkin(source, nick)));
                                     return 1;
-                                }))
-                                .then(ClientCommands.literal("p2").executes(ctx -> {
-                                    ctx.getSource().sendFeedback(Component.literal(setPoint(2)));
-                                    return 1;
-                                }))
-                                .then(ClientCommands.literal("clear").executes(ctx -> {
-                                    clearArea();
-                                    ctx.getSource().sendFeedback(Component.literal("ActorKit: область сброшена."));
-                                    return 1;
-                                })))
-                        .then(ClientCommands.literal("status").executes(ctx -> {
-                            ctx.getSource().sendFeedback(Component.literal(recording
-                                    ? "ActorKit: идёт запись, тик " + tick + ", существ: " + actors.size()
-                                    : "ActorKit: запись не идёт."));
-                            return 1;
-                        }))));
+                                })));
+            }
+            root.then(skin);
+            dispatcher.register(root);
+        });
 
         ClientTickEvents.END_CLIENT_TICK.register(this::onTick);
     }
 
-    // ---------------------------------------------------------------- state for the menu
+    // ---------------------------------------------------------------- state for the menus
 
     public boolean isRecording() {
         return recording;
@@ -214,41 +250,53 @@ public class ActorKit implements ClientModInitializer {
         return RADII[radiusIndex];
     }
 
-    public String getFilterLabel() {
-        return filter.label;
-    }
-
     public String getFilterShortLabel() {
         return filter.shortLabel;
     }
 
-    public boolean hasTake() {
-        return lastTake != null && !lastTake.isEmpty();
+    public void cycleRadius() {
+        radiusIndex = (radiusIndex + 1) % RADII.length;
     }
+
+    public void cycleFilter() {
+        Filter[] all = Filter.values();
+        filter = all[(filter.ordinal() + 1) % all.length];
+    }
+
+    public boolean isExporting() {
+        return exporting;
+    }
+
+    public String getLastSavedName() {
+        return lastSavedName;
+    }
+
+    public boolean didLastSaveFail() {
+        return lastSaveFailed;
+    }
+
+    public String getLastExportName() {
+        return lastExportName;
+    }
+
+    public String getLastExportError() {
+        return lastExportError;
+    }
+
+    public boolean didLastExportFail() {
+        return lastExportFailed;
+    }
+
+    public String getOverwriteTarget() {
+        return overwriteTarget;
+    }
+
+    // area
 
     public boolean hasArea() {
         return point1 != null && point2 != null;
     }
 
-    public boolean canExport() {
-        return hasTake() || hasArea();
-    }
-
-    /** Text for the export button. */
-    public String getExportLabel() {
-        if (hasTake() && hasArea()) {
-            return "Экспорт: запись + блоки";
-        }
-        if (hasArea()) {
-            return "Экспорт блоков в .glb";
-        }
-        if (hasTake()) {
-            return "Экспорт записи в .glb";
-        }
-        return "Экспорт в .glb";
-    }
-
-    /** One line about the selected area for the menu. */
     public String getAreaText() {
         if (hasArea()) {
             int sx = Math.abs(point1.getX() - point2.getX()) + 1;
@@ -267,108 +315,6 @@ public class ActorKit implements ClientModInitializer {
 
     public boolean isAreaTooBig() {
         return hasArea() && AreaScanner.volume(point1, point2) > AreaScanner.MAX_VOLUME;
-    }
-
-    public String getLastExportName() {
-        return lastExportName;
-    }
-
-    public String getLastExportError() {
-        return lastExportError;
-    }
-
-    public boolean didLastExportFail() {
-        return lastExportFailed;
-    }
-
-    public String getLastSavedName() {
-        return lastSavedName;
-    }
-
-    public boolean didLastSaveFail() {
-        return lastSaveFailed;
-    }
-
-    public void cycleRadius() {
-        radiusIndex = (radiusIndex + 1) % RADII.length;
-    }
-
-    public void cycleFilter() {
-        Filter[] all = Filter.values();
-        filter = all[(filter.ordinal() + 1) % all.length];
-    }
-
-    // ---------------------------------------------------------------- control
-
-    public String startRecording() {
-        if (recording) {
-            return "ActorKit: запись уже идёт.";
-        }
-        actors = new LinkedHashMap<>();
-        tick = 0;
-        lastGameTime = Long.MIN_VALUE;
-        poseFailures = 0;
-        recording = true;
-        return "ActorKit: запись началась.";
-    }
-
-    public String stopRecording() {
-        if (!recording) {
-            return "ActorKit: запись не идёт.";
-        }
-        return finishAndSave();
-    }
-
-    /** Stops recording, writes the file, returns a message for the player. */
-    private String finishAndSave() {
-        recording = false;
-        String stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"));
-        String msg;
-        try {
-            Path dir = FabricLoader.getInstance().getGameDir().resolve("actorkit");
-            Files.createDirectories(dir);
-            Path file = dir.resolve("take_" + stamp + ".json");
-
-            JsonObject root = new JsonObject();
-            root.addProperty("format", 2);
-            root.addProperty("minecraft", "26.2");
-            root.addProperty("ticksPerSecond", 20);
-            root.addProperty("totalTicks", tick);
-            JsonArray list = new JsonArray();
-            for (Map.Entry<UUID, Actor> e : actors.entrySet()) {
-                Actor a = e.getValue();
-                JsonObject o = new JsonObject();
-                o.addProperty("uuid", e.getKey().toString());
-                o.addProperty("type", a.type);
-                o.addProperty("name", a.name);
-                o.addProperty("player", a.player);
-                if (a.geometry != null) {
-                    o.add("geometry", a.geometry);
-                }
-                o.add("frames", a.frames);
-                list.add(o);
-            }
-            root.add("actors", list);
-
-            try (Writer w = Files.newBufferedWriter(file)) {
-                GSON.toJson(root, w);
-            }
-            msg = "ActorKit: сохранено " + actors.size() + " существ, " + tick + " тиков → " + file;
-            lastSavedName = file.getFileName().toString();
-            lastSaveFailed = false;
-        } catch (Exception ex) {
-            LOG.error("Could not save take", ex);
-            lastSaveFailed = true;
-            msg = "ActorKit: не удалось сохранить файл (подробности в latest.log).";
-        }
-
-        // Keep the recording in memory so it can still be exported to .glb.
-        lastTake = actors;
-        lastStamp = stamp;
-        lastExportName = null;
-        lastExportFailed = false;
-        actors = new LinkedHashMap<>();
-        return msg;
     }
 
     /** Sets a corner of the area: the block you look at, or the block you stand in. */
@@ -400,37 +346,238 @@ public class ActorKit implements ClientModInitializer {
         point2 = null;
     }
 
-    /** Writes the last recording and/or the selected blocks as one .glb next to the .json. */
+    // takes
+
+    public List<String> takeNames() {
+        return store.list();
+    }
+
+    public String takeInfo(String name) {
+        return TakeStore.shortName(name);
+    }
+
+    public boolean isIncluded(String name) {
+        return store.get(name).included;
+    }
+
+    public void toggleIncluded(String name) {
+        TakeStore.Settings s = store.get(name);
+        s.included = !s.included;
+        store.saveSettings();
+    }
+
+    public int includedCount() {
+        int n = 0;
+        for (String name : store.list()) {
+            if (store.get(name).included) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    public boolean canExport() {
+        return includedCount() > 0 || hasArea();
+    }
+
+    public String getSelectedTake() {
+        return selectedTake;
+    }
+
+    public void setSelectedTake(String name) {
+        selectedTake = name;
+    }
+
+    /** Next recording replaces this take (press again to cancel). */
+    public void toggleOverwrite(String name) {
+        overwriteTarget = name.equals(overwriteTarget) ? null : name;
+    }
+
+    public void deleteTake(String name) {
+        store.delete(name);
+        if (name.equals(selectedTake)) {
+            selectedTake = null;
+        }
+        if (name.equals(overwriteTarget)) {
+            overwriteTarget = null;
+        }
+    }
+
+    public String getSkinLabel(String name) {
+        return store.get(name).skin.label;
+    }
+
+    public String getSkinNick(String name) {
+        return store.get(name).nick;
+    }
+
+    public void cycleSkin(String name) {
+        TakeStore.Settings s = store.get(name);
+        s.skin = s.skin.next();
+        store.saveSettings();
+    }
+
+    /** Sets the skin source (and optionally the nickname) of the selected take, or of the newest one. */
+    public String setSkin(SkinFetcher.Source source, String nick) {
+        String name = selectedTake;
+        if (name == null) {
+            List<String> all = store.list();
+            if (all.isEmpty()) {
+                return "ActorKit: пока нет записей.";
+            }
+            name = all.get(0);
+        }
+        TakeStore.Settings s = store.get(name);
+        s.skin = source;
+        if (nick != null) {
+            s.nick = nick;
+        }
+        store.saveSettings();
+        return "ActorKit: запись " + TakeStore.shortName(name) + " — скин: " + source.label
+                + (s.nick.isEmpty() ? " (по имени актёра)" : ", ник " + s.nick);
+    }
+
+    // ---------------------------------------------------------------- recording control
+
+    public String startRecording() {
+        if (recording) {
+            return "ActorKit: запись уже идёт.";
+        }
+        actors = new LinkedHashMap<>();
+        tick = 0;
+        lastGameTime = Long.MIN_VALUE;
+        poseFailures = 0;
+        recording = true;
+        return overwriteTarget == null
+                ? "ActorKit: запись началась."
+                : "ActorKit: запись началась, она заменит " + TakeStore.shortName(overwriteTarget) + ".";
+    }
+
+    public String stopRecording() {
+        if (!recording) {
+            return "ActorKit: запись не идёт.";
+        }
+        return finishAndSave();
+    }
+
+    /** Stops recording, writes the file, returns a message for the player. */
+    private String finishAndSave() {
+        recording = false;
+        String name = overwriteTarget != null ? overwriteTarget
+                : "take_" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss")) + ".json";
+        String msg;
+        try {
+            Path dir = store.dir();
+            Files.createDirectories(dir);
+            Path file = dir.resolve(name);
+
+            JsonObject root = new JsonObject();
+            root.addProperty("format", 3);
+            root.addProperty("minecraft", "26.2");
+            root.addProperty("ticksPerSecond", 20);
+            root.addProperty("totalTicks", tick);
+            JsonArray list = new JsonArray();
+            for (Map.Entry<UUID, Actor> e : actors.entrySet()) {
+                Actor a = e.getValue();
+                JsonObject o = new JsonObject();
+                o.addProperty("uuid", e.getKey().toString());
+                o.addProperty("type", a.type);
+                o.addProperty("name", a.name);
+                o.addProperty("player", a.player);
+                if (a.texture != null) {
+                    o.addProperty("texture", a.texture);
+                }
+                if (a.geometry != null) {
+                    o.add("geometry", a.geometry);
+                }
+                o.add("frames", a.frames);
+                list.add(o);
+            }
+            root.add("actors", list);
+
+            try (Writer w = Files.newBufferedWriter(file)) {
+                GSON.toJson(root, w);
+            }
+            // an old .glb made from the replaced take would be out of date
+            Files.deleteIfExists(dir.resolve(name.replaceAll("\\.json$", ".glb")));
+
+            msg = "ActorKit: сохранено " + actors.size() + " существ, " + tick + " тиков → " + file;
+            lastSavedName = name;
+            lastSaveFailed = false;
+            selectedTake = name;
+            store.get(name).included = true;
+            store.saveSettings();
+        } catch (Exception ex) {
+            LOG.error("Could not save take", ex);
+            lastSaveFailed = true;
+            msg = "ActorKit: не удалось сохранить файл (подробности в latest.log).";
+        }
+        overwriteTarget = null;
+        lastExportName = null;
+        lastExportFailed = false;
+        actors = new LinkedHashMap<>();
+        return msg;
+    }
+
+    // ---------------------------------------------------------------- export
+
+    /** Puts all included takes and the selected blocks into one .glb. Skins are downloaded in the background. */
     public String exportScene() {
         if (recording) {
             return "ActorKit: сначала останови запись.";
         }
-        boolean take = hasTake();
-        boolean area = hasArea();
-        if (!take && !area) {
-            return "ActorKit: нечего экспортировать: запиши что-нибудь или задай область.";
+        if (exporting) {
+            return "ActorKit: экспорт уже идёт.";
         }
+        List<String> names = new ArrayList<>();
+        List<String> newestFirst = store.list();
+        for (int i = newestFirst.size() - 1; i >= 0; i--) {
+            if (store.get(newestFirst.get(i)).included) {
+                names.add(newestFirst.get(i));
+            }
+        }
+        boolean area = hasArea();
+        if (names.isEmpty() && !area) {
+            return "ActorKit: нечего экспортировать: включи записи в меню «Записи» или задай область.";
+        }
+
+        Minecraft mc = Minecraft.getInstance();
         lastExportError = null;
+        lastExportFailed = false;
+        lastExportName = null;
         try {
             List<GlbExporter.StaticBox> blocks = new ArrayList<>();
             if (area) {
-                Minecraft mc = Minecraft.getInstance();
                 if (mc.level == null) {
                     return "ActorKit: нужен загруженный мир.";
                 }
                 blocks = AreaScanner.scan(mc.level, point1, point2);
             }
 
-            Path dir = FabricLoader.getInstance().getGameDir().resolve("actorkit");
-            Files.createDirectories(dir);
-            String base = take ? "take_" + lastStamp
-                    : "area_" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"));
-            Path file = dir.resolve(base + ".glb");
-            List<GlbExporter.Actor> actorList = take ? toExport(lastTake) : new ArrayList<>();
-            int count = GlbExporter.export(actorList, blocks, file);
-            lastExportName = file.getFileName().toString();
-            lastExportFailed = false;
-            return "ActorKit: экспорт готов (существ: " + count + ", коробок блоков: " + blocks.size() + ") → " + file;
+            List<GlbExporter.Actor> actorList = new ArrayList<>();
+            List<TakeStore.Settings> settingsList = new ArrayList<>();
+            for (String n : names) {
+                TakeStore.Settings st = store.get(n);
+                for (GlbExporter.Actor a : TakeIO.load(store.path(n))) {
+                    if (!a.player && a.textureId != null) {
+                        a.texturePng = ResourceTextures.load(a.textureId);
+                    }
+                    actorList.add(a);
+                    settingsList.add(st);
+                }
+            }
+
+            Files.createDirectories(store.dir());
+            String stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"));
+            String base = names.size() == 1 ? names.get(0).replaceAll("\\.json$", "")
+                    : (names.isEmpty() ? "area_" : "scene_") + stamp;
+            Path file = store.dir().resolve(base + ".glb");
+            Path skinCache = store.skinCache();
+
+            exporting = true;
+            List<GlbExporter.StaticBox> blocksFinal = blocks;
+            CompletableFuture.runAsync(() -> exportInBackground(actorList, settingsList, blocksFinal, file, skinCache));
+            return "ActorKit: экспорт запущен, это может занять несколько секунд.";
         } catch (AreaScanner.AreaTooBigException ex) {
             lastExportFailed = true;
             lastExportError = ex.getMessage();
@@ -442,67 +589,51 @@ public class ActorKit implements ClientModInitializer {
         }
     }
 
-    /** Turns the recorded JSON frames into the plain data the exporter works with. */
-    private static List<GlbExporter.Actor> toExport(Map<UUID, Actor> take) {
-        List<GlbExporter.Actor> result = new ArrayList<>();
-        for (Actor a : take.values()) {
-            GlbExporter.Actor g = new GlbExporter.Actor();
-            g.name = a.name;
-            g.type = a.type;
-            g.player = a.player;
-
-            if (a.geometry != null) {
-                for (Map.Entry<String, JsonElement> e : a.geometry.entrySet()) {
-                    List<float[]> boxes = new ArrayList<>();
-                    for (JsonElement be : e.getValue().getAsJsonArray()) {
-                        JsonArray ba = be.getAsJsonArray();
-                        float[] b = new float[6];
-                        for (int i = 0; i < 6; i++) {
-                            b[i] = ba.get(i).getAsFloat();
-                        }
-                        boxes.add(b);
-                    }
-                    g.boxes.put(e.getKey(), boxes);
+    /** Runs off the game thread: downloads skins, writes the file, then reports back on the game thread. */
+    private void exportInBackground(List<GlbExporter.Actor> actorList, List<TakeStore.Settings> settingsList,
+                                    List<GlbExporter.StaticBox> blocks, Path file, Path skinCache) {
+        String message;
+        String savedName = null;
+        String error = null;
+        try {
+            int noSkin = 0;
+            for (int i = 0; i < actorList.size(); i++) {
+                GlbExporter.Actor a = actorList.get(i);
+                TakeStore.Settings st = settingsList.get(i);
+                if (!a.player) {
+                    continue;
+                }
+                String nick = st.nick.isBlank() ? a.name : st.nick;
+                byte[] png = SkinFetcher.fetch(skinCache, st.skin, nick);
+                if (png != null) {
+                    a.texturePng = png;
+                } else if (st.skin != SkinFetcher.Source.NONE) {
+                    noSkin++;
                 }
             }
-
-            for (JsonElement fe : a.frames) {
-                JsonObject fo = fe.getAsJsonObject();
-                GlbExporter.Frame f = new GlbExporter.Frame();
-                f.tick = fo.get("t").getAsInt();
-                f.x = fo.get("x").getAsDouble();
-                f.y = fo.get("y").getAsDouble();
-                f.z = fo.get("z").getAsDouble();
-                f.bodyYaw = fo.get("bodyYaw").getAsFloat();
-                if (fo.has("parts")) {
-                    for (Map.Entry<String, JsonElement> pe : fo.getAsJsonObject("parts").entrySet()) {
-                        JsonObject po = pe.getValue().getAsJsonObject();
-                        GlbExporter.PartPose p = new GlbExporter.PartPose();
-                        JsonArray pp = po.getAsJsonArray("p");
-                        p.px = pp.get(0).getAsFloat();
-                        p.py = pp.get(1).getAsFloat();
-                        p.pz = pp.get(2).getAsFloat();
-                        JsonArray rr = po.getAsJsonArray("r");
-                        p.rx = rr.get(0).getAsFloat();
-                        p.ry = rr.get(1).getAsFloat();
-                        p.rz = rr.get(2).getAsFloat();
-                        if (po.has("s")) {
-                            JsonArray ss = po.getAsJsonArray("s");
-                            p.sx = ss.get(0).getAsFloat();
-                            p.sy = ss.get(1).getAsFloat();
-                            p.sz = ss.get(2).getAsFloat();
-                        }
-                        if (po.has("v")) {
-                            p.visible = po.get("v").getAsBoolean();
-                        }
-                        f.parts.put(pe.getKey(), p);
-                    }
-                }
-                g.frames.add(f);
-            }
-            result.add(g);
+            int count = GlbExporter.export(actorList, blocks, file);
+            savedName = file.getFileName().toString();
+            message = "ActorKit: экспорт готов (существ: " + count + ", коробок блоков: " + blocks.size() + ") → " + file
+                    + (noSkin > 0 ? ". Скин не найден у игроков: " + noSkin : "");
+        } catch (Throwable t) {
+            LOG.error("Export failed", t);
+            error = "Не удалось экспортировать (см. latest.log)";
+            message = "ActorKit: " + error;
         }
-        return result;
+
+        final String doneName = savedName;
+        final String doneError = error;
+        final String doneMessage = message;
+        Minecraft.getInstance().execute(() -> {
+            exporting = false;
+            lastExportName = doneName;
+            lastExportFailed = doneError != null;
+            lastExportError = doneError;
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.player != null) {
+                mc.player.sendSystemMessage(Component.literal(doneMessage));
+            }
+        });
     }
 
     // ---------------------------------------------------------------- tick
@@ -576,28 +707,29 @@ public class ActorKit implements ClientModInitializer {
             f.addProperty("offHand", BuiltInRegistries.ITEM.getKey(off.getItem()).toString());
         }
 
-        ModelPart root = posedRoot(e);
-        if (root != null) {
+        Posed posed = posedModel(e, actor.geometry == null && !actor.player);
+        if (posed != null) {
             JsonObject parts = new JsonObject();
-            walk("root", root, parts);
+            walk("root", posed.root(), parts);
             f.add("parts", parts);
 
-            // The shape of the model does not change, so it is read only once per actor.
+            // The shape and texture of the model do not change, so they are read only once per actor.
             if (actor.geometry == null) {
                 JsonObject geometry = new JsonObject();
-                collectBoxes("root", root, geometry);
+                collectQuads("root", posed.root(), geometry);
                 actor.geometry = geometry;
+                actor.texture = posed.texture();
             }
         }
         return f;
     }
 
     /**
-     * Lets the game's own renderer pose the model of this entity and returns its root part.
-     * Returns null if the entity has no standard living-entity model.
+     * Lets the game's own renderer pose the model of this entity and returns its root part
+     * (and, if asked, the id of its texture). Returns null if the entity has no standard living-entity model.
      */
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private ModelPart posedRoot(LivingEntity e) {
+    private Posed posedModel(LivingEntity e, boolean wantTexture) {
         try {
             EntityRenderer renderer = Minecraft.getInstance().getEntityRenderDispatcher().getRenderer(e);
             if (!(renderer instanceof LivingEntityRenderer living)) {
@@ -607,7 +739,7 @@ public class ActorKit implements ClientModInitializer {
             living.extractRenderState(e, state, 1.0F);
             EntityModel model = (EntityModel) living.getModel();
             model.setupAnim(state);
-            return model.root();
+            return new Posed(model.root(), wantTexture ? textureIdOf(living, state) : null);
         } catch (Throwable t) {
             if (poseFailures++ < 3) {
                 LOG.warn("Could not read model pose of {}", e.getType(), t);
@@ -616,27 +748,45 @@ public class ActorKit implements ClientModInitializer {
         }
     }
 
-    /** Reads the boxes of every part: path -> [[minX,minY,minZ,maxX,maxY,maxZ], ...] in model pixels. */
+    /** Asks the renderer for its texture id by name, so a change in the class does not break the build. */
+    private static String textureIdOf(Object renderer, Object state) {
+        for (Method m : renderer.getClass().getMethods()) {
+            if (!m.getName().equals("getTextureLocation") || m.getParameterCount() != 1) {
+                continue;
+            }
+            try {
+                m.setAccessible(true);
+                Object result = m.invoke(renderer, state);
+                if (result != null && result.toString().endsWith(".png")) {
+                    return result.toString();
+                }
+            } catch (Throwable ignored) {
+                // try the next method with this name
+            }
+        }
+        return null;
+    }
+
+    /** Reads the faces of every part: path -> list of quads (4 corners with x, y, z in model pixels and u, v). */
     @SuppressWarnings("unchecked")
-    private static void collectBoxes(String path, ModelPart part, JsonObject out) {
+    private static void collectQuads(String path, ModelPart part, JsonObject out) {
         if (cubesField != null) {
             try {
-                JsonArray boxes = new JsonArray();
+                JsonArray quads = new JsonArray();
                 for (Object cube : (List<Object>) cubesField.get(part)) {
-                    float[] b = ModelReflect.cubeBounds(cube);
-                    if (b != null) {
+                    for (float[] q : ModelReflect.cubeQuads(cube)) {
                         JsonArray a = new JsonArray();
-                        for (float v : b) {
+                        for (float v : q) {
                             a.add(r(v));
                         }
-                        boxes.add(a);
+                        quads.add(a);
                     }
                 }
-                if (boxes.size() > 0) {
-                    out.add(path, boxes);
+                if (quads.size() > 0) {
+                    out.add(path, quads);
                 }
             } catch (Exception ex) {
-                LOG.warn("Could not read boxes of part {}", path, ex);
+                LOG.warn("Could not read faces of part {}", path, ex);
             }
         }
 
@@ -646,7 +796,7 @@ public class ActorKit implements ClientModInitializer {
         try {
             Map<String, ModelPart> children = (Map<String, ModelPart>) childrenField.get(part);
             for (Map.Entry<String, ModelPart> c : children.entrySet()) {
-                collectBoxes(path + "/" + c.getKey(), c.getValue(), out);
+                collectQuads(path + "/" + c.getKey(), c.getValue(), out);
             }
         } catch (Exception ignored) {
             // leave the children out rather than break the recording
