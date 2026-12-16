@@ -19,7 +19,7 @@ import java.util.Set;
  * This class knows nothing about Minecraft, so it can be tested on its own.
  *
  * Every actor becomes a tree of nodes that copies the model: actor -> flip -> offset -> root -> head, body, ...
- * Every model part that has cubes gets a mesh of plain coloured boxes (no textures yet).
+ * Every model part that has cubes gets a mesh. With a skin/texture PNG the mesh is textured, otherwise plain colours.
  * Position/rotation of every part is animated with keyframes, one per recorded game tick.
  *
  * The chain actor -> flip -> offset copies what the game does before it draws a living entity:
@@ -50,8 +50,19 @@ public final class GlbExporter {
         public String type = "";
         public boolean player;
         public final List<Frame> frames = new ArrayList<>();
-        /** part path -> boxes {minX, minY, minZ, maxX, maxY, maxZ} in model pixels (1/16 block) */
-        public final Map<String, List<float[]>> boxes = new LinkedHashMap<>();
+        /**
+         * part path -> quads. A quad is 20 numbers: four corners, each as x, y, z (model pixels, 1/16 block)
+         * followed by u, v (0..1 position on the texture). Corners go counter-clockwise seen from outside.
+         */
+        public final Map<String, List<float[]>> quads = new LinkedHashMap<>();
+        /** Resource id of the texture of a mob (informational; the PNG itself is in texturePng). */
+        public String textureId;
+        /** PNG file of the skin or texture; null means plain colours. */
+        public byte[] texturePng;
+        /** Where to get the skin of a player: AUTO, ELY, MOJANG or NONE. */
+        public String skinSource = "AUTO";
+        /** Nickname to take the skin from; empty means the name of the actor. */
+        public String skinNick = "";
     }
 
     /** One axis-aligned box of the world (a block or a part of a block), in world coordinates. */
@@ -158,6 +169,9 @@ public final class GlbExporter {
     private final List<Integer> sceneRoots = new ArrayList<>();
     private final List<String> meshes = new ArrayList<>();
     private final List<String> materials = new ArrayList<>();
+    private final List<String> images = new ArrayList<>();
+    private final List<String> textures = new ArrayList<>();
+    private final List<String> texSamplers = new ArrayList<>();
     private final Map<Integer, Integer> materialByColor = new HashMap<>();
     private final List<String> accessors = new ArrayList<>();
     private final List<String> bufferViews = new ArrayList<>();
@@ -226,6 +240,8 @@ public final class GlbExporter {
 
         Map<String, Integer> nodeByPath = new HashMap<>();
         int colorIndex = 0;
+        boolean textured = a.texturePng != null;
+        int texMat = textured ? texturedMaterial(a.texturePng) : -1;
         for (Map.Entry<String, PartPose> e : first.parts.entrySet()) {
             String path = e.getKey();
             String leaf = path.substring(path.lastIndexOf('/') + 1);
@@ -277,9 +293,11 @@ public final class GlbExporter {
             applyTrack(node, idx, "scale", s, 3, timeAcc, animated);
 
             // mesh
-            List<float[]> boxes = a.boxes.get(path);
-            if (boxes != null && !boxes.isEmpty() && p0.visible && !OVERLAY_PARTS.contains(leaf)) {
-                node.mesh = addBoxMesh(path, boxes, colorIndex++);
+            List<float[]> quads = a.quads.get(path);
+            boolean skipOverlay = !textured && OVERLAY_PARTS.contains(leaf);
+            if (quads != null && !quads.isEmpty() && p0.visible && !skipOverlay) {
+                int mat = textured ? texMat : material(PALETTE[colorIndex++ % PALETTE.length]);
+                node.mesh = addQuadMesh(path, quads, mat, textured);
             }
         }
     }
@@ -392,9 +410,41 @@ public final class GlbExporter {
         Node marker = newNode("marker");
         int idx = nodes.size() - 1;
         parent.children.add(idx);
-        List<float[]> boxes = new ArrayList<>();
-        boxes.add(new float[]{-4F, 8F, -4F, 4F, 24F, 4F});
-        marker.mesh = addBoxMesh("marker", boxes, 0);
+        List<float[]> quads = quadsFromBox(new float[]{-4F, 8F, -4F, 4F, 24F, 4F});
+        marker.mesh = addQuadMesh("marker", quads, material(PALETTE[0]), false);
+    }
+
+    /** Six outward-facing quads (no texture coordinates) for a box {minX, minY, minZ, maxX, maxY, maxZ}. */
+    public static List<float[]> quadsFromBox(float[] b) {
+        float[] min = {Math.min(b[0], b[3]), Math.min(b[1], b[4]), Math.min(b[2], b[5])};
+        float[] max = {Math.max(b[0], b[3]), Math.max(b[1], b[4]), Math.max(b[2], b[5])};
+        List<float[]> out = new ArrayList<>();
+        for (int[] face : FACES) {
+            int na = face[0];
+            int ua = face[2];
+            int va = face[3];
+            float[] c = {min[0], min[1], min[2]};
+            c[na] = face[1] > 0 ? max[na] : min[na];
+            float su = max[ua] - min[ua];
+            float sv = max[va] - min[va];
+            float[][] corner = new float[4][];
+            corner[0] = c.clone();
+            corner[1] = c.clone();
+            corner[1][ua] += su;
+            corner[2] = c.clone();
+            corner[2][ua] += su;
+            corner[2][va] += sv;
+            corner[3] = c.clone();
+            corner[3][va] += sv;
+            float[] q = new float[20];
+            for (int k = 0; k < 4; k++) {
+                q[k * 5] = corner[k][0];
+                q[k * 5 + 1] = corner[k][1];
+                q[k * 5 + 2] = corner[k][2];
+            }
+            out.add(q);
+        }
+        return out;
     }
 
     private Node newNode(String name) {
@@ -455,64 +505,86 @@ public final class GlbExporter {
 
     // ---------------------------------------------------------------- meshes
 
-    private int addBoxMesh(String name, List<float[]> boxes, int colorIndex) {
-        int nb = boxes.size();
-        float[] pos = new float[nb * 24 * 3];
-        float[] nor = new float[nb * 24 * 3];
-        short[] idx = new short[nb * 36];
-        int pi = 0;
-        int ii = 0;
-        int vertex = 0;
+    /** One mesh for all quads of a part. Positions are converted from model pixels to blocks. */
+    private int addQuadMesh(String name, List<float[]> quads, int materialIndex, boolean withUv) {
+        int nq = quads.size();
+        float[] pos = new float[nq * 12];
+        float[] nor = new float[nq * 12];
+        float[] uv = new float[nq * 8];
+        short[] idx = new short[nq * 6];
 
-        for (float[] b : boxes) {
-            float[] min = {Math.min(b[0], b[3]) / 16F, Math.min(b[1], b[4]) / 16F, Math.min(b[2], b[5]) / 16F};
-            float[] max = {Math.max(b[0], b[3]) / 16F, Math.max(b[1], b[4]) / 16F, Math.max(b[2], b[5]) / 16F};
-
-            for (int[] face : FACES) {
-                int na = face[0];
-                int ua = face[2];
-                int va = face[3];
-                float[] c = {min[0], min[1], min[2]};
-                c[na] = face[1] > 0 ? max[na] : min[na];
-                float su = max[ua] - min[ua];
-                float sv = max[va] - min[va];
-
-                float[][] corner = new float[4][];
-                corner[0] = c.clone();
-                corner[1] = c.clone();
-                corner[1][ua] += su;
-                corner[2] = c.clone();
-                corner[2][ua] += su;
-                corner[2][va] += sv;
-                corner[3] = c.clone();
-                corner[3][va] += sv;
-
-                for (int k = 0; k < 4; k++) {
-                    pos[pi] = corner[k][0];
-                    pos[pi + 1] = corner[k][1];
-                    pos[pi + 2] = corner[k][2];
-                    nor[pi + na] = face[1];
-                    pi += 3;
-                }
-                idx[ii++] = (short) vertex;
-                idx[ii++] = (short) (vertex + 1);
-                idx[ii++] = (short) (vertex + 2);
-                idx[ii++] = (short) vertex;
-                idx[ii++] = (short) (vertex + 2);
-                idx[ii++] = (short) (vertex + 3);
-                vertex += 4;
+        for (int qi = 0; qi < nq; qi++) {
+            float[] q = quads.get(qi);
+            for (int k = 0; k < 4; k++) {
+                pos[qi * 12 + k * 3] = q[k * 5] / 16F;
+                pos[qi * 12 + k * 3 + 1] = q[k * 5 + 1] / 16F;
+                pos[qi * 12 + k * 3 + 2] = q[k * 5 + 2] / 16F;
+                uv[qi * 8 + k * 2] = q[k * 5 + 3];
+                uv[qi * 8 + k * 2 + 1] = q[k * 5 + 4];
             }
+            // face normal from the first three corners
+            float ax = q[5] - q[0], ay = q[6] - q[1], az = q[7] - q[2];
+            float bx = q[10] - q[0], by = q[11] - q[1], bz = q[12] - q[2];
+            float nx = ay * bz - az * by;
+            float ny = az * bx - ax * bz;
+            float nz = ax * by - ay * bx;
+            float len = (float) Math.sqrt(nx * nx + ny * ny + nz * nz);
+            if (len < 1e-9F) {
+                nx = 0F;
+                ny = 1F;
+                nz = 0F;
+            } else {
+                nx /= len;
+                ny /= len;
+                nz /= len;
+            }
+            for (int k = 0; k < 4; k++) {
+                nor[qi * 12 + k * 3] = nx;
+                nor[qi * 12 + k * 3 + 1] = ny;
+                nor[qi * 12 + k * 3 + 2] = nz;
+            }
+            int v = qi * 4;
+            idx[qi * 6] = (short) v;
+            idx[qi * 6 + 1] = (short) (v + 1);
+            idx[qi * 6 + 2] = (short) (v + 2);
+            idx[qi * 6 + 3] = (short) v;
+            idx[qi * 6 + 4] = (short) (v + 2);
+            idx[qi * 6 + 5] = (short) (v + 3);
         }
 
         int posAcc = addFloatAccessor(pos, 3, "VEC3", true, 34962);
         int norAcc = addFloatAccessor(nor, 3, "VEC3", false, 34962);
+        int uvAcc = withUv ? addFloatAccessor(uv, 2, "VEC2", false, 34962) : -1;
         int idxAcc = addIndexAccessor(idx);
-        int mat = material(PALETTE[colorIndex % PALETTE.length]);
 
         int meshIdx = meshes.size();
         meshes.add("{\"name\":" + str(name) + ",\"primitives\":[{\"attributes\":{\"POSITION\":" + posAcc
-                + ",\"NORMAL\":" + norAcc + "},\"indices\":" + idxAcc + ",\"material\":" + mat + "}]}");
+                + ",\"NORMAL\":" + norAcc + (withUv ? ",\"TEXCOORD_0\":" + uvAcc : "")
+                + "},\"indices\":" + idxAcc + ",\"material\":" + materialIndex + "}]}");
         return meshIdx;
+    }
+
+    /** A material that shows the PNG as a pixel-sharp texture; transparent pixels stay transparent. */
+    private int texturedMaterial(byte[] png) {
+        if (texSamplers.isEmpty()) {
+            texSamplers.add("{\"magFilter\":9728,\"minFilter\":9728,\"wrapS\":33071,\"wrapT\":33071}");
+        }
+        align4();
+        int offset = binSize;
+        ensure(png.length);
+        System.arraycopy(png, 0, bin, binSize, png.length);
+        binSize += png.length;
+        int view = addView(offset, png.length, -1);
+
+        int image = images.size();
+        images.add("{\"bufferView\":" + view + ",\"mimeType\":\"image/png\"}");
+        int texture = textures.size();
+        textures.add("{\"sampler\":0,\"source\":" + image + "}");
+
+        int idx = materials.size();
+        materials.add("{\"name\":\"skin" + idx + "\",\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":"
+                + texture + "},\"metallicFactor\":0,\"roughnessFactor\":1},\"alphaMode\":\"MASK\",\"alphaCutoff\":0.5,\"doubleSided\":true}");
+        return idx;
     }
 
     private int material(int rgb) {
@@ -643,6 +715,11 @@ public final class GlbExporter {
         }
         if (!materials.isEmpty()) {
             j.append(",\"materials\":[").append(String.join(",", materials)).append(']');
+        }
+        if (!textures.isEmpty()) {
+            j.append(",\"samplers\":[").append(String.join(",", texSamplers)).append(']');
+            j.append(",\"images\":[").append(String.join(",", images)).append(']');
+            j.append(",\"textures\":[").append(String.join(",", textures)).append(']');
         }
         if (!accessors.isEmpty()) {
             j.append(",\"accessors\":[").append(String.join(",", accessors)).append(']');
