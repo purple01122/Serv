@@ -1,0 +1,145 @@
+package dev.actorkit;
+
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.network.chat.Component;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/** Settings: put the blocks of the main take into the world while playing, record as long as the main take, undo. */
+public class SettingsScreen extends Screen {
+
+    private static final int PANEL_W = 260;
+    private static final int PANEL_H = 188;
+    private static final int BTN_W = 220;
+    private static final int BTN_H = 20;
+    private static final int ACCENT = 0xFFA855F7;
+
+    private final ActorKit kit;
+    private final Screen parent;
+    private Button placeButton;
+    private Button matchButton;
+    private Button undoButton;
+
+    public SettingsScreen(ActorKit kit, Screen parent) {
+        super(Component.literal("Настройки"));
+        this.kit = kit;
+        this.parent = parent;
+    }
+
+    private int panelLeft() {
+        return (this.width - PANEL_W) / 2;
+    }
+
+    private int panelTop() {
+        return Math.max(4, (this.height - PANEL_H) / 2);
+    }
+
+    @Override
+    protected void init() {
+        int x = (this.width - BTN_W) / 2;
+        int top = panelTop();
+
+        placeButton = Button.builder(Component.empty(), b -> {
+            kit.togglePlaceBlocks();
+            refreshButtons();
+        }).bounds(x, top + 26, BTN_W, BTN_H).build();
+
+        matchButton = Button.builder(Component.empty(), b -> {
+            kit.toggleMatchMainTime();
+            refreshButtons();
+        }).bounds(x, top + 76, BTN_W, BTN_H).build();
+
+        undoButton = Button.builder(Component.empty(), b -> {
+            say(kit.undoBlocks());
+            refreshButtons();
+        }).bounds(x, top + 126, BTN_W, BTN_H).build();
+
+        Button backButton = Button.builder(Component.literal("Назад"), b -> this.onClose())
+                .bounds(x, top + 160, BTN_W, BTN_H).build();
+
+        this.addRenderableWidget(placeButton);
+        this.addRenderableWidget(matchButton);
+        this.addRenderableWidget(undoButton);
+        this.addRenderableWidget(backButton);
+        refreshButtons();
+    }
+
+    /** Shows the answer of a command in the chat, like a typed command would. */
+    private void say(String text) {
+        if (this.minecraft != null && this.minecraft.player != null) {
+            this.minecraft.player.sendSystemMessage(Component.literal(text));
+        }
+    }
+
+    private void refreshButtons() {
+        placeButton.setMessage(Component.literal("Ставить блоки: " + (kit.isPlaceBlocks() ? "да" : "нет")));
+        matchButton.setMessage(Component.literal("Запись как главная по времени: " + (kit.isMatchMainTime() ? "да" : "нет")));
+        int n = kit.undoableBlocks();
+        undoButton.setMessage(Component.literal(n > 0 ? "Вернуть блоки (" + n + ")" : "Вернуть блоки"));
+        undoButton.active = n > 0;
+    }
+
+    @Override
+    public void onClose() {
+        this.minecraft.gui.setScreen(parent);
+    }
+
+    @Override
+    public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
+        refreshButtons();
+        super.extractRenderState(graphics, mouseX, mouseY, delta);
+
+        int left = panelLeft();
+        int top = panelTop();
+        int cx = this.width / 2;
+        int textLeft = (this.width - BTN_W) / 2;
+
+        graphics.outline(left, top, PANEL_W, PANEL_H, ACCENT);
+        drawCentered(graphics, "Настройки", cx, top + 7, 0xFFFFFFFF);
+        graphics.fill(left + 12, top + 18, left + PANEL_W - 12, top + 19, ACCENT);
+
+        drawWrapped(graphics, "При проигрывании ставит блоки главной записи (только творческий режим).",
+                textLeft, top + 48, BTN_W);
+
+        String main = kit.mainTakeInfo();
+        if (main != null && main.length() > 16) {
+            main = main.substring(0, 15) + "..";
+        }
+        drawWrapped(graphics, main == null
+                        ? "Длина как у главной, она играет вместе. Сначала выбери главную (Гл)."
+                        : "Длина как у главной (" + main + "), она играет вместе.",
+                textLeft, top + 98, BTN_W);
+
+        drawWrapped(graphics, "Возвращает заменённые блоки.", textLeft, top + 148, BTN_W);
+    }
+
+    private void drawCentered(GuiGraphicsExtractor graphics, String text, int cx, int y, int color) {
+        graphics.text(this.font, text, cx - this.font.width(text) / 2, y, color, true);
+    }
+
+    /** Draws grey text in at most two lines of the given width (the rest is cut). */
+    private void drawWrapped(GuiGraphicsExtractor graphics, String text, int x, int y, int width) {
+        List<String> lines = new ArrayList<>();
+        StringBuilder line = new StringBuilder();
+        for (String word : text.split(" ")) {
+            String next = line.length() == 0 ? word : line + " " + word;
+            if (this.font.width(next) > width && line.length() > 0) {
+                lines.add(line.toString());
+                line = new StringBuilder(word);
+            } else {
+                line = new StringBuilder(next);
+            }
+        }
+        lines.add(line.toString());
+        for (int i = 0; i < Math.min(2, lines.size()); i++) {
+            graphics.text(this.font, lines.get(i), x, y + i * 10, 0xFF888888, true);
+        }
+    }
+
+    public boolean isPauseScreen() {
+        return false;
+    }
+}
